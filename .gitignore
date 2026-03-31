@@ -1,0 +1,38 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+.eggs/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Test / coverage
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Generated plots
+*.png
+
+# Generated report files (not examples)
+*.md
+!README.md
+!CLAUDE.md
+
+# Generated JSON outputs (keep examples/)
+*.json
+!examples/*.json
+
+# Planning files
+task_plan.md
+findings.md
+progress.md
+
+# IDE
+.vscode/
+.idea/

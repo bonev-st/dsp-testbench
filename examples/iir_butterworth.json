@@ -1,0 +1,8 @@
+{
+  "component_type": "iir_butterworth",
+  "name": "hp200_butter4",
+  "filter_type": "highpass",
+  "fs": 8000.0,
+  "cutoff": 200.0,
+  "order": 4
+}

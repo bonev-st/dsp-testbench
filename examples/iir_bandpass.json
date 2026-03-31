@@ -1,0 +1,8 @@
+{
+  "component_type": "iir_bandpass",
+  "name": "bandpass_example",
+  "fs": 1000.0,
+  "lowcut": 100.0,
+  "highcut": 300.0,
+  "order": 4
+}

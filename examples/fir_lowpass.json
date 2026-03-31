@@ -1,0 +1,9 @@
+{
+  "component_type": "fir",
+  "name": "lp100",
+  "filter_type": "lowpass",
+  "fs": 1000.0,
+  "cutoff": 100.0,
+  "order": 51,
+  "window": "hamming"
+}

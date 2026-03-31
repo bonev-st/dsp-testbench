@@ -1,0 +1,6 @@
+{
+  "component_type": "energy_detector",
+  "name": "ed64",
+  "window_size": 64,
+  "threshold": 0.1
+}

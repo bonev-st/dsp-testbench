@@ -1,0 +1,6 @@
+{
+  "component_type": "dc_remover",
+  "name": "dc_block",
+  "fs": 1000.0,
+  "fc": 10.0
+}

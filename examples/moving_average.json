@@ -1,0 +1,5 @@
+{
+  "component_type": "moving_average",
+  "name": "ma16",
+  "window_size": 16
+}
