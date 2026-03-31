@@ -192,3 +192,180 @@ python3 -m pytest tests/test_components.py -v -k "energy_detector"
 - numpy
 - scipy
 - matplotlib
+
+---
+
+## Embedded Examples (ARM Cortex-M3 / M4 / M33)
+
+Ready-to-use C and C++ implementations for all filter types, backed by
+**CMSIS-DSP** (`arm_math.h`).  Files live in `examples/embedded/`.
+
+### Directory layout
+
+```
+examples/embedded/
+├── c/
+│   ├── fir_lowpass.h / .c          FIR lowpass (51-tap Hamming, 100 Hz / 1 kHz)
+│   ├── iir_butterworth.h / .c      IIR Butterworth LP + HP (order 4, SOS/biquad)
+│   ├── iir_bandpass_sos.h / .c     IIR Butterworth BP 20-300 Hz / 2 kHz (3 SOS stages)
+│   ├── dc_remover.h / .c           DC remover (1st-order IIR, fc=10 Hz / 1 kHz)
+│   ├── energy_detector.h / .c      RMS energy detector (window=64, arm_rms_f32)
+│   ├── moving_average.h / .c       Moving average N=16 (FIR box, arm_fir_f32)
+│   └── coeff_gen.py                Python script to regenerate all coefficients
+└── cpp/
+    ├── FirFilter.hpp / .cpp        Template FIR + FirLowpass100Hz specialisation
+    ├── IirBiquad.hpp / .cpp        Template biquad DF1 + LP/HP/BP specialisations
+    ├── DcRemover.hpp / .cpp        DcRemover10Hz (inherits IirBiquad<1>)
+    ├── EnergyDetector.hpp          Header-only template, EnergyDetector64 alias
+    └── MovingAverage.hpp           Header-only template, MovingAverage16 alias
+```
+
+### Prerequisites
+
+Add CMSIS-DSP to your project.  The simplest way is via your IDE's package
+manager (STM32CubeIDE, MCUXpresso, SEGGER Embedded Studio) or manually:
+
+```
+# Clone CMSIS-DSP (or use the copy bundled with your MCU vendor SDK)
+git clone --depth 1 https://github.com/ARM-software/CMSIS-DSP.git
+```
+
+Include path required: `CMSIS-DSP/Include` (provides `arm_math.h`).
+
+Link with the pre-built static library for your core:
+- Cortex-M3 (no FPU): `libarm_cortexM3l_math.a`
+- Cortex-M4 (FPU):    `libarm_cortexM4lf_math.a`
+- Cortex-M33 (FPU):   `libarm_cortexM33l_math.a`
+
+Or build CMSIS-DSP from source; the CMake build is documented in the repo.
+
+### CMSIS-DSP key facts
+
+#### FIR filter (`arm_fir_f32`)
+
+Coefficients must be stored in **time-reversed order**: `{h[N-1], ..., h[0]}`.
+State buffer size = `numTaps + blockSize - 1`.
+
+```c
+arm_fir_init_f32(&S, numTaps, pCoeffs, pState, blockSize);
+arm_fir_f32(&S, pSrc, pDst, blockSize);
+```
+
+#### IIR biquad cascade DF1 (`arm_biquad_cascade_df1_f32`)
+
+Coefficients per stage (5 values): `{b0, b1, b2, a1_cmsis, a2_cmsis}`.
+
+**Sign convention (critical):** CMSIS _adds_ the feedback, while scipy/MATLAB
+_subtract_ it.  You must negate `a1` and `a2`:
+
+```
+a1_cmsis = -a1_scipy
+a2_cmsis = -a2_scipy
+```
+
+State buffer = 4 values per stage: `{x[n-1], x[n-2], y[n-1], y[n-2]}`.
+
+```c
+arm_biquad_cascade_df1_init_f32(&S, numStages, pCoeffs, pState);
+arm_biquad_cascade_df1_f32(&S, pSrc, pDst, blockSize);
+```
+
+#### RMS / energy (`arm_rms_f32`, `arm_power_f32`)
+
+```c
+arm_rms_f32(pSrc, blockSize, &rmsResult);    // RMS = sqrt(sum(x²)/N)
+arm_power_f32(pSrc, blockSize, &powResult);  // Power = sum(x²)
+```
+
+### Quick-start C example
+
+```c
+#include "iir_bandpass_sos.h"
+#include "energy_detector.h"
+
+static iir_bp_t    g_bp;
+static float32_t   g_buf_bp[IIR_BP_BLOCK_SIZE];
+static float32_t   g_rms_full, g_rms_bp;
+
+void app_init(void)
+{
+    iir_bp_init(&g_bp);
+}
+
+void app_process(const float32_t *adc_buf)
+{
+    iir_bp_process(&g_bp, adc_buf, g_buf_bp, IIR_BP_BLOCK_SIZE);
+
+    energy_det_rms(adc_buf,   &g_rms_full);
+    energy_det_rms(g_buf_bp,  &g_rms_bp);
+
+    float32_t ratio = g_rms_bp / (g_rms_full + 1e-9f);
+
+    if (g_rms_bp > ENERGY_DET_THRESHOLD && ratio > 0.85f) {
+        /* thunder candidate — add persistence counter here */
+    }
+}
+```
+
+### Quick-start C++ example
+
+```cpp
+#include "IirBiquad.hpp"
+#include "EnergyDetector.hpp"
+#include "DcRemover.hpp"
+
+static DcRemover10Hz      g_dc;
+static IirBandpass20_300  g_bp;
+static EnergyDetector64   g_ed;
+
+void app_init() {
+    /* constructors call arm_xxx_init automatically */
+}
+
+void app_process(const float32_t *adc_buf, float32_t *out_buf) {
+    float32_t buf_dc[64];
+    float32_t buf_bp[64];
+
+    g_dc.process(adc_buf, buf_dc, 64);   // remove DC offset first
+    g_bp.process(buf_dc,  buf_bp, 64);   // bandpass 20-300 Hz
+
+    float32_t rms_full = g_ed.rms(buf_dc);
+    float32_t rms_bp   = g_ed.rms(buf_bp);
+    float32_t ratio    = rms_bp / (rms_full + 1e-9f);
+
+    if (rms_bp > 0.1f && ratio > 0.85f) {
+        /* thunder candidate */
+    }
+}
+```
+
+### Regenerating coefficients
+
+Run `examples/embedded/c/coeff_gen.py` to recompute all coefficient arrays for
+different sample rates, cutoff frequencies, or filter orders:
+
+```bash
+python3 examples/embedded/c/coeff_gen.py
+```
+
+The script prints CMSIS-ready C arrays (already sign-corrected) that can be
+pasted directly into the `.c` / `.cpp` files.
+
+### Filter selection guide
+
+| Requirement | Use |
+|---|---|
+| Gentle smoothing, low CPU | `moving_average` (box FIR) |
+| Sharp lowpass, linear phase | `fir_lowpass` (windowed sinc) |
+| Low-latency lowpass / highpass | `iir_butterworth` (SOS biquad) |
+| Bandpass (e.g. thunder 20-300 Hz) | `iir_bandpass_sos` (SOS biquad) |
+| Remove ADC DC offset | `dc_remover` (1st-order biquad) |
+| Signal presence / level detection | `energy_detector` (arm_rms_f32) |
+
+### Cortex-M variant notes
+
+| Core | FPU | Recommended IIR form | Notes |
+|---|---|---|---|
+| Cortex-M3 | none | DF1 (float32 in SW) | Use integer or Q15/Q31 for performance |
+| Cortex-M4 | yes (single) | DF1 or DF2T | DF2T halves state memory; use with float32 only |
+| Cortex-M33 | yes (single) | DF1 or DF2T | Same as M4; TrustZone does not affect DSP |

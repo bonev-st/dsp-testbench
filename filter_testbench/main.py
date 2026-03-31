@@ -17,6 +17,7 @@ def cmd_wizard(args: argparse.Namespace) -> None:
 
 
 def cmd_design_filter(args: argparse.Namespace) -> None:
+    from filter_testbench.embed import generate as embed_generate
     kwargs = _filter_kwargs_from_args(args)
     component = build_component(args.type, **kwargs)
     print(f"Designed component: {args.type}")
@@ -26,6 +27,15 @@ def cmd_design_filter(args: argparse.Namespace) -> None:
     if args.report:
         from filter_testbench.report import generate_report
         generate_report(component, args.report)
+    for lang, out_dir in (("c", args.embed_c), ("cpp", args.embed_cpp)):
+        if out_dir:
+            written = embed_generate(
+                component, out_dir, lang=lang,
+                block_size=args.block_size, force=args.force,
+                source_json=args.save,
+            )
+            for p in written:
+                print(f"  wrote: {p}")
 
 
 def cmd_analyze(args: argparse.Namespace) -> None:
@@ -60,6 +70,24 @@ def cmd_export_json(args: argparse.Namespace) -> None:
     kwargs = _filter_kwargs_from_args(args)
     component = build_component(args.type, **kwargs)
     save_component_json(component, args.output)
+
+
+def cmd_embed(args: argparse.Namespace) -> None:
+    from filter_testbench.embed import generate
+    component = load_component_json(args.component)
+    written = generate(
+        component,
+        output_dir=args.output_dir,
+        lang=args.lang,
+        block_size=args.block_size,
+        force=args.force,
+        source_json=args.component,
+    )
+    if written:
+        for p in written:
+            print(f"  wrote: {p}")
+    else:
+        print("  nothing written (stable files exist; use --force to overwrite)")
 
 
 # ---------------------------------------------------------------------------
@@ -142,6 +170,14 @@ def _add_design_filter_parser(sub: argparse._SubParsersAction) -> None:
     p.add_argument("--name", default="", help="Optional label for the component.")
     p.add_argument("--save", metavar="PATH", help="Save component config to JSON.")
     p.add_argument("--report", metavar="PATH", help="Write a Markdown report with coefficients and Mermaid diagram to PATH.")
+    p.add_argument("--embed-c", metavar="DIR", dest="embed_c",
+                   help="Also generate CMSIS-DSP C files into DIR.")
+    p.add_argument("--embed-cpp", metavar="DIR", dest="embed_cpp",
+                   help="Also generate CMSIS-DSP C++ files into DIR.")
+    p.add_argument("--block-size", type=int, default=64, dest="block_size",
+                   help="BLOCK_SIZE macro for generated files (default: 64).")
+    p.add_argument("--force", action="store_true",
+                   help="Overwrite stable .h/.c files even if they already exist.")
 
 
 def _add_analyze_parser(sub: argparse._SubParsersAction) -> None:
@@ -177,6 +213,23 @@ def _add_run_test_parser(sub: argparse._SubParsersAction) -> None:
                    help="Output directory for PNG files (default: current dir).")
     p.add_argument("--no-show", action="store_true",
                    help="Do not display plots interactively (headless mode).")
+
+
+def _add_embed_parser(sub: argparse._SubParsersAction) -> None:
+    p = sub.add_parser(
+        "embed",
+        help="Generate CMSIS-DSP C/C++ coefficient files from a saved component JSON.",
+    )
+    p.add_argument("--component", required=True, metavar="PATH",
+                   help="Path to component JSON file (from design-filter --save).")
+    p.add_argument("--lang", choices=["c", "cpp", "both"], default="both",
+                   help="Language(s) to generate (default: both).")
+    p.add_argument("--output-dir", metavar="DIR", default=".", dest="output_dir",
+                   help="Output directory. For --lang both, c/ and cpp/ subdirs are created.")
+    p.add_argument("--block-size", type=int, default=64, dest="block_size",
+                   help="BLOCK_SIZE macro value (default: 64).")
+    p.add_argument("--force", action="store_true",
+                   help="Overwrite stable .h/.c files even if they already exist.")
 
 
 def _add_export_json_parser(sub: argparse._SubParsersAction) -> None:
@@ -215,6 +268,7 @@ def main() -> None:
     _add_analyze_parser(sub)
     _add_run_test_parser(sub)
     _add_export_json_parser(sub)
+    _add_embed_parser(sub)
 
     args = parser.parse_args()
 
@@ -224,6 +278,7 @@ def main() -> None:
         "analyze":       cmd_analyze,
         "run-test":      cmd_run_test,
         "export-json":   cmd_export_json,
+        "embed":         cmd_embed,
     }
     handlers[args.cmd](args)
 
