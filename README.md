@@ -114,6 +114,265 @@ ftb export-json --type fir --subtype lowpass --fs 1000 --cutoff 100 --order 51 -
 
 ---
 
+## Theory of Operation
+
+Each DSP module in this testbench maps to a well-defined mathematical model.
+The sections below explain the underlying signal processing theory, design
+choices, and practical trade-offs for every component.
+
+---
+
+### FIR Filter (windowed-sinc)
+
+A Finite Impulse Response (FIR) filter computes output as a weighted sum of the
+current and past input samples — a discrete-time convolution:
+
+```
+y[n] = Σ_{k=0}^{N-1}  h[k] · x[n-k]
+```
+
+where `h[k]` are the `N` filter **taps** (coefficients) and `N` is the filter
+order.  The z-domain transfer function has only zeros (no poles), so the filter
+is **unconditionally stable**.
+
+**Windowed-sinc design** (`firwin`)
+
+The ideal lowpass impulse response is an infinite sinc function:
+
+```
+h_ideal[n] = (2·fc/fs) · sinc(2·fc·(n - (N-1)/2) / fs)
+```
+
+Truncating it to `N` samples and multiplying by a **window function** w[n]
+controls the trade-off between transition-band width and stop-band attenuation:
+
+| Window   | Main-lobe width | Side-lobe attenuation |
+|----------|-----------------|----------------------|
+| Rectangular | narrowest    | ~13 dB (poor)        |
+| Hann     | moderate        | ~44 dB               |
+| Hamming  | moderate        | ~53 dB (default)     |
+| Blackman | widest          | ~74 dB               |
+
+A **highpass** filter is obtained by spectral inversion: the lowpass prototype
+taps `h_lp` are negated and the centre tap is incremented by 1, effectively
+subtracting the lowpass response from a pure delay (an all-pass).  This
+requires an **odd** tap count so that the delay is an integer sample; the
+implementation silently increments even orders by one.
+
+**Linear phase** — FIR filters designed this way have a symmetric `h[k]`,
+which gives exactly linear phase (constant group delay = (N−1)/2 samples).
+This is critical for applications where waveform shape matters (e.g. ECG,
+audio).
+
+**Key parameter:** `order` (number of taps `N`).  A larger `N` gives a
+sharper transition band at the cost of more multiply-accumulate (MAC)
+operations per sample and greater latency.  A practical rule of thumb for the
+Kaiser formula is `N ≈ (A − 8) / (2.285 · Δω)` where `A` is the desired
+stop-band attenuation in dB and `Δω = 2π·(f_stop − f_pass)/fs`.
+
+---
+
+### IIR Butterworth Filter (lowpass / highpass)
+
+An Infinite Impulse Response (IIR) filter introduces feedback — the output
+depends on both past inputs and past outputs:
+
+```
+y[n] = (1/a[0]) · ( Σ b[k]·x[n-k]  −  Σ a[k]·y[n-k] )
+```
+
+The z-domain transfer function is a ratio of polynomials:
+
+```
+H(z) = B(z)/A(z) = (b[0] + b[1]z⁻¹ + … + b[M]z⁻ᴹ)
+                  / (1   + a[1]z⁻¹ + … + a[N]z⁻ᴺ)
+```
+
+**Butterworth approximation** maximises flatness in the passband.  The
+magnitude response satisfies:
+
+```
+|H(jΩ)|² = 1 / (1 + (Ω/Ωc)^{2N})
+```
+
+giving −3 dB exactly at the cutoff and a roll-off of −20·N dB/decade beyond
+it.  There is no ripple in either band.
+
+**Bilinear transform** maps the continuous-time Butterworth prototype poles
+from the s-plane to the z-plane while preserving the −3 dB point (with
+frequency pre-warping applied internally by `scipy.signal.butter`).
+
+**Direct-form I implementation** is used via `scipy.signal.lfilter`.  For
+orders above ~6 the direct-form polynomial coefficients become numerically
+ill-conditioned; the IIR Bandpass component uses SOS form instead (see below).
+
+**Highpass variant** — a lowpass-to-highpass frequency transformation is
+applied during the analog prototype stage, effectively replacing `s → Ωc/s`
+before the bilinear transform.
+
+**Key parameter:** `order`.  Each order adds one pole and rolls off the
+stop-band by an extra −20 dB/decade.  Doubling the order roughly doubles
+CPU cost.  The group delay is non-linear (increases near the cutoff), which
+can distort transients.
+
+---
+
+### IIR Butterworth Bandpass (Second-Order Sections)
+
+A bandpass filter passes frequencies between `lowcut` and `highcut` and
+attenuates everything outside that band.  The design follows two steps:
+
+1. **Lowpass prototype → bandpass** via the LP-to-BP frequency transformation
+   `s → Q·(s/ω₀ + ω₀/s)`, where `ω₀ = sqrt(ωl·ωh)` is the geometric centre
+   frequency and `Q = ω₀/(ωh − ωl)` is the quality factor.  This doubles the
+   filter order: an order-`N` Butterworth lowpass becomes an order-`2N`
+   bandpass.
+
+2. **Second-Order Sections (SOS)** — the high-order transfer function is
+   factored into a cascade of biquad (2nd-order) stages:
+
+   ```
+   H(z) = Π_k  (b0_k + b1_k·z⁻¹ + b2_k·z⁻²)
+               / (1   + a1_k·z⁻¹ + a2_k·z⁻²)
+   ```
+
+   Each stage has at most two poles.  This decomposition is far more
+   numerically stable than working with the full polynomial for orders above ~6
+   because each biquad operates near its own pole pair rather than having to
+   represent all poles with a single high-degree polynomial.
+
+**`sosfilt`** processes the stages sequentially, piping the output of one
+biquad into the input of the next.  On ARM Cortex-M targets each biquad maps
+directly onto `arm_biquad_cascade_df1_f32` (see Embedded Examples).
+
+**`get_tf()`** converts back to a single polynomial via `sos2tf` for analysis
+purposes (frequency response, stability plots), but filtering always uses SOS.
+
+---
+
+### DC Remover (first-order IIR highpass)
+
+DC offset (a constant bias on the signal) sits at 0 Hz.  Removing it is
+equivalent to a very narrow highpass filter with the null exactly at DC.
+
+The transfer function is:
+
+```
+H(z) = (1 − z⁻¹) / (1 − R·z⁻¹)
+```
+
+- The **numerator** `(1 − z⁻¹)` places a **zero at z = 1** (DC, ω = 0),
+  giving exactly zero gain at 0 Hz regardless of `R`.
+- The **denominator** `(1 − R·z⁻¹)` places a **pole at z = R**, just inside
+  the unit circle.  The closer `R` is to 1, the narrower and sharper the notch
+  around DC, meaning lower frequencies are also passed.
+
+The pole radius is derived from the desired −3 dB highpass cutoff `fc`:
+
+```
+R = exp(−2π·fc / fs)
+```
+
+In the time domain this is the classic leaky-integrator subtraction:
+
+```
+y[n] = x[n] − x[n−1] + R·y[n−1]
+```
+
+The `x[n] − x[n−1]` term is a first-difference (removes DC), and the
+`R·y[n−1]` term is a one-pole smoother that bleeds energy back in to restore
+the AC response.  Together they give a sharp notch at DC with minimal
+distortion above `fc`.
+
+**Stability:** the single pole lies at `z = R < 1`, always inside the unit
+circle, so the filter is unconditionally stable for any `fc > 0`.
+
+**Typical values:** `R = 0.99` corresponds to `fc ≈ fs/(200π) ≈ 1.6 Hz` at
+`fs = 1 kHz`.  The default `fc = 10 Hz` gives `R ≈ 0.9391` at 1 kHz.
+
+---
+
+### Moving Average (FIR box filter)
+
+The moving average computes the arithmetic mean of the last `N` input samples:
+
+```
+y[n] = (1/N) · Σ_{k=0}^{N-1} x[n-k]
+```
+
+This is a length-`N` FIR filter with all taps equal to `1/N` — a rectangular
+(box) window.  Its frequency response has a closed-form expression:
+
+```
+|H(e^{jω})| = |sin(Nω/2)| / (N · |sin(ω/2)|)
+```
+
+This is a **sinc-shaped** magnitude response in frequency.  The first null
+occurs at `f = fs/N`, which is the effective cutoff.  The stop-band is not
+flat — it contains side-lobes at `−13 dB` relative to the passband (the
+rectangular window's characteristic attenuation).
+
+**Why use it despite poor frequency selectivity?**
+
+- Zero multiply cost on integer hardware (reduce to a sum + subtract of oldest
+  sample using a circular buffer).
+- Minimum group delay for a given smoothing window.
+- Natural interpretation: the output is a time-domain average, directly
+  meaningful for slowly varying physical quantities (temperature, pressure,
+  slow envelope).
+- With a power-of-two `N`, the division becomes a bit-shift.
+
+**Cascading** two moving averages of length `N` gives a triangular impulse
+response with better side-lobe suppression (~26 dB).  Three cascades approach
+a Gaussian.
+
+---
+
+### Energy Detector (non-overlapping RMS)
+
+The energy detector measures the short-time signal power level — not a filter
+in the frequency-selective sense, but a **feature extractor** that converts a
+waveform into a scalar energy envelope.
+
+**Algorithm:**
+
+1. Divide the input signal `x[n]` into non-overlapping **frames** of length
+   `window_size` W.
+2. For each frame `m`, compute the Root Mean Square (RMS):
+
+   ```
+   E[m] = sqrt( (1/W) · Σ_{k=0}^{W-1} x[m·W + k]² )
+   ```
+
+3. Return the array `E[0], E[1], …` whose length is `floor(len(x) / W)`.
+
+The output is therefore **downsampled** by a factor of `W` relative to the
+input — this is a critical behavioural difference from every other component
+in the testbench (see the CLAUDE.md note on separate time axes).
+
+**Energy vs. power vs. amplitude**
+
+- `E[m]` is the RMS amplitude of the frame, proportional to `sqrt(power)`.
+- Squaring `E[m]` gives mean power (`E²[m]`).
+- The `threshold` config field is compared against `E[m]` (RMS, not power).
+
+**Window size trade-off**
+
+| Small W | Large W |
+|---------|---------|
+| Fine time resolution | Coarse time resolution |
+| Higher output sample rate | Lower output sample rate |
+| More noise in the energy estimate | Smoother, lower-variance estimate |
+
+A good rule of thumb is `W ≥ 2·fs/f_min` where `f_min` is the lowest signal
+frequency of interest, so that each window contains at least one full cycle.
+
+**No transfer function** — because the squaring operation is non-linear,
+`H(z) = B(z)/A(z)` does not exist for this block.  `get_tf()` raises
+`NotImplementedError` and the analysis module skips frequency-domain plots.
+
+---
+
 ## Supported Components
 
 | Name | `--type` key | Key parameters |
